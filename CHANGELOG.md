@@ -5,6 +5,19 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- `goophy configure` and the pi extension read the gateway's model list in
+  models.dev's shape (`/api/models-dev/api.json`, forwarded by goophy with
+  the login), so opencode learns each model's name, context and output limits,
+  tool calling, reasoning (only where every effort opencode offers is
+  accepted) and image input, and pi its limits and image input,
+  without anyone typing them in. Settings already in the client's config are
+  kept, and a capability the gateway has not probed yet is not claimed.
+  Upstreams without the list, or an `API_KEY` that is not a login, fall back
+  to `/v1/models` as before.
+
 ## [0.5.0] - 2026-11-22
 
 ### Changed

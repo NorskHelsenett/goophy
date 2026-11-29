@@ -300,3 +300,147 @@ func TestSnippetsMatchWhatIsWritten(t *testing.T) {
 		t.Errorf("pi snippet %s (%v)", PiSettingsSnippet(o), err)
 	}
 }
+
+func TestDiscoverModelsPrefersModelsDev(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case ModelsDevPath:
+			_, _ = w.Write([]byte(`{"pair":{"id":"pair","models":{
+				"nhn-coder":{"id":"nhn-coder","name":"Qwen3.8 27B","reasoning":true,"reasoning_options":[{"type":"effort","values":["low","medium","high"]}],"tool_call":true,"attachment":true,"limit":{"context":262144,"output":32768}},
+				"nhn-large":{"id":"nhn-large","name":"nhn-large","reasoning":true,"reasoning_options":[{"type":"effort","values":["low","medium","xhigh"]}],"limit":{"context":131072,"output":32768}},
+				"bge-reranker":{"id":"bge-reranker","limit":{"context":512,"output":128}}}}}`))
+		case "/v1/models":
+			t.Error("fell back to /v1/models")
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	ms, err := DiscoverModels(context.Background(), srv.URL+"/v1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ms) != 2 || ms[0].ID != "nhn-coder" || ms[1].ID != "nhn-large" {
+		t.Fatalf("%+v", ms)
+	}
+	c := ms[0]
+	if c.ContextWindow != 262144 || c.Info == nil || c.Info.Name != "Qwen3.8 27B" || !c.Info.ToolCall || !c.Info.Reasoning || !c.Info.Attachment || c.Info.Output != 32768 {
+		t.Errorf("nhn-coder = %+v %+v", c, c.Info)
+	}
+	// It refuses "high", which opencode would offer.
+	if ms[1].Info.Reasoning {
+		t.Error("nhn-large claims reasoning without the high effort")
+	}
+}
+
+// A stalled models.dev list must not eat the time /v1/models needs.
+func TestDiscoverModelsFallsBackWhenModelsDevStalls(t *testing.T) {
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case ModelsDevPath:
+			select {
+			case <-release:
+			case <-r.Context().Done():
+			}
+		case "/v1/models":
+			_, _ = w.Write([]byte(`{"data":[{"id":"nhn-coder","max_model_len":262144}]}`))
+		}
+	}))
+	defer srv.Close()
+	defer close(release)
+	ms, err := DiscoverModels(context.Background(), srv.URL+"/v1")
+	if err != nil || len(ms) != 1 || ms[0].ID != "nhn-coder" {
+		t.Errorf("%+v %v", ms, err)
+	}
+}
+
+// A goophy in front of something other than the gateway, or with an API_KEY
+// that is not a login, gets no models.dev list: /v1/models still works.
+func TestDiscoverModelsFallsBackToV1(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case ModelsDevPath:
+			http.Error(w, "forbidden", http.StatusForbidden)
+		case "/v1/models":
+			_, _ = w.Write([]byte(`{"data":[{"id":"nhn-coder","max_model_len":262144}]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	ms, err := DiscoverModels(context.Background(), srv.URL+"/v1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ms) != 1 || ms[0].ID != "nhn-coder" || ms[0].Info != nil {
+		t.Errorf("%+v", ms)
+	}
+}
+
+func TestOpencodeGetsCapabilities(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "opencode.json")
+	// The user turned tool calls and images off for nhn-large and set its
+	// limit; goophy must not undo any of it.
+	if err := os.WriteFile(path, []byte(`{"provider":{"goophy":{"models":{"nhn-large":{"name":"mine","tool_call":false,"attachment":false,"limit":{"context":1000,"output":10}}}}}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	coder := Model{ID: "nhn-coder", ContextWindow: 262144, Info: &ModelInfo{Name: "Qwen3.8 27B", Output: 16384, ToolCall: true, Reasoning: true, Attachment: true}}
+	large := Model{ID: "nhn-large", ContextWindow: 131072, Info: &ModelInfo{Name: "Large", Output: 999, ToolCall: true, Attachment: true}}
+	// Not probed yet: nothing is known, so nothing is claimed.
+	medium := Model{ID: "nhn-medium", ContextWindow: 65536, Info: &ModelInfo{}}
+	if _, err := ConfigureOpencode(path, Options{BaseURL: "http://l/v1", DefaultModel: "nhn-coder", Models: []Model{coder, large, medium}}); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(path)
+	var cfg struct {
+		Provider map[string]struct {
+			Models map[string]map[string]any `json:"models"`
+		} `json:"provider"`
+	}
+	if err := json.Unmarshal(b, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	ms := cfg.Provider["goophy"].Models
+	c := ms["nhn-coder"]
+	if c["name"] != "Qwen3.8 27B" || c["tool_call"] != true || c["reasoning"] != true || c["attachment"] != true {
+		t.Errorf("nhn-coder = %v", c)
+	}
+	if l, _ := c["limit"].(map[string]any); l["output"] != float64(16384) {
+		t.Errorf("nhn-coder limit = %v", c["limit"])
+	}
+	if l := ms["nhn-large"]; l["name"] != "mine" || l["tool_call"] != false || l["attachment"] != false || l["modalities"] != nil {
+		t.Errorf("nhn-large = %v", l)
+	} else if lim, _ := l["limit"].(map[string]any); lim["context"] != float64(1000) || lim["output"] != float64(10) {
+		t.Errorf("nhn-large limit = %v", l["limit"])
+	}
+	m := ms["nhn-medium"]
+	for _, k := range []string{"tool_call", "reasoning", "attachment", "modalities"} {
+		if _, has := m[k]; has {
+			t.Errorf("nhn-medium got %s: %v", k, m)
+		}
+	}
+}
+
+// An upstream that answers every path with its web app, or lists only
+// embedding models, falls back to /v1/models too.
+func TestDiscoverModelsFallsBackOnOtherAnswers(t *testing.T) {
+	for name, body := range map[string]string{
+		"html":      `<!doctype html><html></html>`,
+		"other":     `{"detail":"Not Found"}`,
+		"embedding": `{"pair":{"models":{"nomic-embed-text":{"id":"nomic-embed-text"}}}}`,
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/v1/models" {
+				_, _ = w.Write([]byte(`{"data":[{"id":"nhn-coder"}]}`))
+				return
+			}
+			_, _ = w.Write([]byte(body))
+		}))
+		ms, err := DiscoverModels(context.Background(), srv.URL+"/v1")
+		srv.Close()
+		if err != nil || len(ms) != 1 || ms[0].Info != nil {
+			t.Errorf("%s: %+v %v", name, ms, err)
+		}
+	}
+}
