@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 )
@@ -40,6 +41,20 @@ type Options struct {
 type Model struct {
 	ID            string
 	ContextWindow int // 0 when unknown
+	// Info comes from the gateway's models.dev list; nil when only
+	// /v1/models answered.
+	Info *ModelInfo
+}
+
+// ModelInfo is what the gateway knows about a model beyond its context
+// window. The flags only ever add a capability: false means "not known",
+// so a model the gateway has not probed yet keeps the client's defaults.
+type ModelInfo struct {
+	Name       string
+	Output     int  // 0 when unknown
+	Reasoning  bool // and takes every effort opencode offers
+	ToolCall   bool
+	Attachment bool // takes images
 }
 
 // FallbackModels is used when goophy is not running at configure time.
@@ -101,11 +116,110 @@ func brief(v any) string {
 
 var nonChat = regexp.MustCompile(`(?i)(embedding|reranker|embed-)`)
 
-// DiscoverModels asks a running goophy for its chat models.
+// ModelsDevPath is where the gateway lists its models in models.dev's
+// api.json shape. goophy forwards it like any other path, with the login.
+const ModelsDevPath = "/api/models-dev/api.json"
+
+// DiscoverModels asks a running goophy for its chat models: from the
+// gateway's models.dev list when it has one (limits and capabilities), else
+// from /v1/models (context windows only). An upstream that is not the
+// gateway, or an API_KEY that is not a goophy login, gets the second.
 func DiscoverModels(ctx context.Context, baseURL string) ([]Model, error) {
-	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	base := strings.TrimRight(baseURL, "/")
+	// Each request gets its own deadline, so a slow models.dev list still
+	// leaves /v1/models its full time.
+	devCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	ms, err := discoverModelsDev(devCtx, strings.TrimSuffix(base, "/v1")+ModelsDevPath)
+	cancel()
+	if err == nil {
+		return ms, nil
+	}
+	v1Ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(baseURL, "/")+"/models", nil)
+	return discoverV1Models(v1Ctx, base)
+}
+
+// discoverModelsDev reads a models.dev api.json: providers, each with a map
+// of models. The gateway publishes one provider.
+func discoverModelsDev(ctx context.Context, url string) ([]Model, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, err
+	}
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("GET %s: %s", ModelsDevPath, res.Status)
+	}
+	var body map[string]struct {
+		Models map[string]struct {
+			ID         string `json:"id"`
+			Name       string `json:"name"`
+			Attachment bool   `json:"attachment"`
+			Reasoning  bool   `json:"reasoning"`
+			Options    []struct {
+				Type   string   `json:"type"`
+				Values []string `json:"values"`
+			} `json:"reasoning_options"`
+			ToolCall bool `json:"tool_call"`
+			Limit    struct {
+				Context int `json:"context"`
+				Output  int `json:"output"`
+			} `json:"limit"`
+		} `json:"models"`
+	}
+	if err := json.NewDecoder(res.Body).Decode(&body); err != nil {
+		return nil, fmt.Errorf("GET %s: %w", ModelsDevPath, err)
+	}
+	var out []Model
+	for _, p := range body {
+		for key, m := range p.Models {
+			id := m.ID
+			if id == "" {
+				id = key
+			}
+			if nonChat.MatchString(id) {
+				continue
+			}
+			out = append(out, Model{ID: id, ContextWindow: m.Limit.Context, Info: &ModelInfo{
+				Name: m.Name, Output: m.Limit.Output,
+				Reasoning: m.Reasoning && offersOpencodeEfforts(m.Options), ToolCall: m.ToolCall, Attachment: m.Attachment,
+			}})
+		}
+	}
+	if len(out) == 0 {
+		return nil, errors.New("the models.dev list has no chat models")
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out, nil
+}
+
+// offersOpencodeEfforts reports whether a model takes every reasoning
+// effort opencode offers for a reasoning model (low, medium, high). Some
+// gateway models refuse "high", and opencode would let the user pick it.
+func offersOpencodeEfforts(opts []struct {
+	Type   string   `json:"type"`
+	Values []string `json:"values"`
+}) bool {
+	for _, o := range opts {
+		if o.Type != "effort" {
+			continue
+		}
+		have := map[string]bool{}
+		for _, v := range o.Values {
+			have[v] = true
+		}
+		return have["low"] && have["medium"] && have["high"]
+	}
+	return false
+}
+
+// discoverV1Models reads the OpenAI model list.
+func discoverV1Models(ctx context.Context, base string) ([]Model, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/models", nil)
 	if err != nil {
 		return nil, err
 	}
@@ -228,15 +342,42 @@ func mergeOpencode(cfg map[string]any, o Options) (changes, []string) {
 	for _, m := range o.catalog() {
 		entry, ok := models[m.ID].(map[string]any)
 		if !ok {
-			entry = map[string]any{"name": m.ID}
+			name := m.ID
+			if m.Info != nil && m.Info.Name != "" {
+				name = m.Info.Name
+			}
+			entry = map[string]any{"name": name}
 			added = append(added, m.ID)
 		}
-		// Fill in limits learnt from a running goophy, without touching
-		// limits the user set.
-		if _, has := entry["limit"]; !has && m.ContextWindow > 0 {
-			entry["limit"] = map[string]any{"context": m.ContextWindow, "output": outputCap(m.ContextWindow)}
+		// Fill in what a running goophy knows, without touching anything
+		// the user set.
+		fill := func(key string, v any, report string) {
+			if _, has := entry[key]; has {
+				return
+			}
+			entry[key] = v
 			if ok {
-				ch = append(ch, Change{Key: "models." + m.ID + ".limit", New: fmt.Sprintf("context %d", m.ContextWindow)})
+				ch = append(ch, Change{Key: "models." + m.ID + "." + key, New: report})
+			}
+		}
+		if m.ContextWindow > 0 {
+			out := outputCap(m.ContextWindow)
+			if m.Info != nil && m.Info.Output > 0 {
+				out = m.Info.Output
+			}
+			fill("limit", map[string]any{"context": m.ContextWindow, "output": out}, fmt.Sprintf("context %d", m.ContextWindow))
+		}
+		if i := m.Info; i != nil {
+			if i.ToolCall {
+				fill("tool_call", true, "true")
+			}
+			if i.Reasoning {
+				fill("reasoning", true, "true")
+			}
+			// A user's "attachment": false also rules out the image modality.
+			if a, has := entry["attachment"]; i.Attachment && (!has || a == true) {
+				fill("attachment", true, "true")
+				fill("modalities", map[string]any{"input": []any{"text", "image"}, "output": []any{"text"}}, "text, image")
 			}
 		}
 		models[m.ID] = entry

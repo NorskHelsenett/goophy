@@ -713,3 +713,31 @@ func TestErrorBodyReachesClientWhole(t *testing.T) {
 		t.Fatalf("status %d, body %d bytes; want 500 and %d bytes", rec.Code, rec.Body.Len(), len(big))
 	}
 }
+
+// goophy configure and the pi extension read the gateway's models.dev list
+// through goophy, so it must reach the gateway unchanged and with the key,
+// whatever flavour the upstream was detected as.
+func TestModelsDevListIsForwarded(t *testing.T) {
+	var gotPath, gotAuth string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath, gotAuth = r.URL.Path, r.Header.Get("Authorization")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	for _, kind := range []UpstreamKind{UpstreamUnknown, UpstreamOllama, UpstreamVLLM, UpstreamOpenWebUI, UpstreamOpenAI} {
+		p, err := NewOllamaProxy("127.0.0.1", "0", upstream.URL, "", kind)
+		if err != nil {
+			t.Fatalf("NewOllamaProxy: %v", err)
+		}
+		p.SetKeySource(func() (string, error) { return "login", nil })
+		gotPath, gotAuth = "", ""
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/api/models-dev/api.json", nil)
+		req.Host = "127.0.0.1:22434"
+		p.handle(p.newReverseProxy())(rec, req)
+		if gotPath != "/api/models-dev/api.json" || gotAuth != "Bearer login" {
+			t.Errorf("%s: upstream got %q with %q", kind, gotPath, gotAuth)
+		}
+	}
+}
