@@ -5,6 +5,16 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Changed
+- `goophy configure opencode` turns on reasoning for each model the gateway
+  lists reasoning efforts for, and gives opencode exactly those efforts to
+  pick from. Before, a model got reasoning only when it took all of
+  opencode's own low, medium and high, so nhn-coder had none. Efforts set by
+  hand in the model's `variants` are kept. Rerun `goophy configure opencode`
+  to get it.
+
 ## [0.8.1] - 2026-12-04
 
 ### Fixed
