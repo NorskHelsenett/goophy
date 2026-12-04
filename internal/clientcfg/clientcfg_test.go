@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -307,7 +308,8 @@ func TestDiscoverModelsPrefersModelsDev(t *testing.T) {
 		case ModelsDevPath:
 			_, _ = w.Write([]byte(`{"pair":{"id":"pair","models":{
 				"nhn-coder":{"id":"nhn-coder","name":"Qwen3.8 27B","reasoning":true,"reasoning_options":[{"type":"effort","values":["low","medium","high"]}],"tool_call":true,"attachment":true,"limit":{"context":262144,"output":32768}},
-				"nhn-large":{"id":"nhn-large","name":"nhn-large","reasoning":true,"reasoning_options":[{"type":"effort","values":["low","medium","xhigh"]}],"limit":{"context":131072,"output":32768}},
+				"nhn-large":{"id":"nhn-large","name":"nhn-large","reasoning":true,"reasoning_options":[{"type":"toggle"},{"type":"effort","values":["low","high","","high","xhigh"]}],"limit":{"context":131072,"output":32768}},
+				"nhn-small":{"id":"nhn-small","reasoning":false,"reasoning_options":[{"type":"effort","values":["low"]}],"limit":{"context":8192}},
 				"bge-reranker":{"id":"bge-reranker","limit":{"context":512,"output":128}}}}}`))
 		case "/v1/models":
 			t.Error("fell back to /v1/models")
@@ -320,16 +322,20 @@ func TestDiscoverModelsPrefersModelsDev(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(ms) != 2 || ms[0].ID != "nhn-coder" || ms[1].ID != "nhn-large" {
+	if len(ms) != 3 || ms[0].ID != "nhn-coder" || ms[1].ID != "nhn-large" || ms[2].ID != "nhn-small" {
 		t.Fatalf("%+v", ms)
 	}
 	c := ms[0]
-	if c.ContextWindow != 262144 || c.Info == nil || c.Info.Name != "Qwen3.8 27B" || !c.Info.ToolCall || !c.Info.Reasoning || !c.Info.Attachment || c.Info.Output != 32768 {
+	if c.ContextWindow != 262144 || c.Info == nil || c.Info.Name != "Qwen3.8 27B" || !c.Info.ToolCall || !slices.Equal(c.Info.Efforts, []string{"low", "medium", "high"}) || !c.Info.Attachment || c.Info.Output != 32768 {
 		t.Errorf("nhn-coder = %+v %+v", c, c.Info)
 	}
-	// It refuses "high", which opencode would offer.
-	if ms[1].Info.Reasoning {
-		t.Error("nhn-large claims reasoning without the high effort")
+	// The gateway's list as given, less blanks and repeats.
+	if got := ms[1].Info.Efforts; !slices.Equal(got, []string{"low", "high", "xhigh"}) {
+		t.Errorf("nhn-large efforts = %v", got)
+	}
+	// Efforts listed for a model that does not reason are not claimed.
+	if got := ms[2].Info.Efforts; got != nil {
+		t.Errorf("nhn-small efforts = %v", got)
 	}
 }
 
@@ -385,7 +391,7 @@ func TestOpencodeGetsCapabilities(t *testing.T) {
 	if err := os.WriteFile(path, []byte(`{"provider":{"goophy":{"models":{"nhn-large":{"name":"mine","tool_call":false,"attachment":false,"limit":{"context":1000,"output":10}}}}}}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	coder := Model{ID: "nhn-coder", ContextWindow: 262144, Info: &ModelInfo{Name: "Qwen3.8 27B", Output: 16384, ToolCall: true, Reasoning: true, Attachment: true}}
+	coder := Model{ID: "nhn-coder", ContextWindow: 262144, Info: &ModelInfo{Name: "Qwen3.8 27B", Output: 16384, ToolCall: true, Attachment: true, Efforts: []string{"low", "high", "xhigh"}}}
 	large := Model{ID: "nhn-large", ContextWindow: 131072, Info: &ModelInfo{Name: "Large", Output: 999, ToolCall: true, Attachment: true}}
 	// Not probed yet: nothing is known, so nothing is claimed.
 	medium := Model{ID: "nhn-medium", ContextWindow: 65536, Info: &ModelInfo{}}
@@ -406,6 +412,10 @@ func TestOpencodeGetsCapabilities(t *testing.T) {
 	if c["name"] != "Qwen3.8 27B" || c["tool_call"] != true || c["reasoning"] != true || c["attachment"] != true {
 		t.Errorf("nhn-coder = %v", c)
 	}
+	// Exactly the gateway's efforts, so opencode offers no "medium".
+	if v, _ := json.Marshal(c["variants"]); string(v) != `{"high":{"reasoningEffort":"high"},"low":{"reasoningEffort":"low"},"xhigh":{"reasoningEffort":"xhigh"}}` {
+		t.Errorf("nhn-coder variants = %s", v)
+	}
 	if l, _ := c["limit"].(map[string]any); l["output"] != float64(16384) {
 		t.Errorf("nhn-coder limit = %v", c["limit"])
 	}
@@ -415,7 +425,7 @@ func TestOpencodeGetsCapabilities(t *testing.T) {
 		t.Errorf("nhn-large limit = %v", l["limit"])
 	}
 	m := ms["nhn-medium"]
-	for _, k := range []string{"tool_call", "reasoning", "attachment", "modalities"} {
+	for _, k := range []string{"tool_call", "reasoning", "variants", "attachment", "modalities"} {
 		if _, has := m[k]; has {
 			t.Errorf("nhn-medium got %s: %v", k, m)
 		}

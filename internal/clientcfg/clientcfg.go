@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -51,10 +52,12 @@ type Model struct {
 // so a model the gateway has not probed yet keeps the client's defaults.
 type ModelInfo struct {
 	Name       string
-	Output     int  // 0 when unknown
-	Reasoning  bool // and takes every effort opencode offers
+	Output     int // 0 when unknown
 	ToolCall   bool
 	Attachment bool // takes images
+	// Efforts are the reasoning efforts the model takes, as the gateway
+	// names them; nil when it does not reason or lists none.
+	Efforts []string
 }
 
 // FallbackModels is used when goophy is not running at configure time.
@@ -186,8 +189,11 @@ func discoverModelsDev(ctx context.Context, url string) ([]Model, error) {
 			}
 			out = append(out, Model{ID: id, ContextWindow: m.Limit.Context, Info: &ModelInfo{
 				Name: m.Name, Output: m.Limit.Output,
-				Reasoning: m.Reasoning && offersOpencodeEfforts(m.Options), ToolCall: m.ToolCall, Attachment: m.Attachment,
+				ToolCall: m.ToolCall, Attachment: m.Attachment,
 			}})
+			if m.Reasoning {
+				out[len(out)-1].Info.Efforts = efforts(m.Options)
+			}
 		}
 	}
 	if len(out) == 0 {
@@ -197,24 +203,25 @@ func discoverModelsDev(ctx context.Context, url string) ([]Model, error) {
 	return out, nil
 }
 
-// offersOpencodeEfforts reports whether a model takes every reasoning
-// effort opencode offers for a reasoning model (low, medium, high). Some
-// gateway models refuse "high", and opencode would let the user pick it.
-func offersOpencodeEfforts(opts []struct {
+// efforts returns the values of a models.dev "effort" option, without
+// blanks or repeats, in the gateway's order.
+func efforts(opts []struct {
 	Type   string   `json:"type"`
 	Values []string `json:"values"`
-}) bool {
+}) []string {
+	var out []string
 	for _, o := range opts {
 		if o.Type != "effort" {
 			continue
 		}
-		have := map[string]bool{}
 		for _, v := range o.Values {
-			have[v] = true
+			if v != "" && !slices.Contains(out, v) {
+				out = append(out, v)
+			}
 		}
-		return have["low"] && have["medium"] && have["high"]
+		break
 	}
-	return false
+	return out
 }
 
 // discoverV1Models reads the OpenAI model list.
@@ -371,8 +378,16 @@ func mergeOpencode(cfg map[string]any, o Options) (changes, []string) {
 			if i.ToolCall {
 				fill("tool_call", true, "true")
 			}
-			if i.Reasoning {
+			// opencode's own effort list for a reasoning model is low, medium
+			// and high, and some models refuse one of those. Its variants
+			// replace that list with the efforts the gateway names.
+			if len(i.Efforts) > 0 {
 				fill("reasoning", true, "true")
+				variants := map[string]any{}
+				for _, e := range i.Efforts {
+					variants[e] = map[string]any{"reasoningEffort": e}
+				}
+				fill("variants", variants, strings.Join(i.Efforts, ", "))
 			}
 			// A user's "attachment": false also rules out the image modality.
 			if a, has := entry["attachment"]; i.Attachment && (!has || a == true) {
