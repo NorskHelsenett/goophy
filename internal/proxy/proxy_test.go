@@ -1,13 +1,16 @@
 package proxy
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -739,5 +742,38 @@ func TestModelsDevListIsForwarded(t *testing.T) {
 		if gotPath != "/api/models-dev/api.json" || gotAuth != "Bearer login" {
 			t.Errorf("%s: upstream got %q with %q", kind, gotPath, gotAuth)
 		}
+	}
+}
+
+// TestProxyQuietWhenClientCancels: a client that gives up on a request (pi
+// cancels a model-list fetch when it starts a newer one) is not a proxy error
+// and must not be logged as one. An upstream that cannot be reached still is.
+func TestProxyQuietWhenClientCancels(t *testing.T) {
+	var logs bytes.Buffer
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	}))
+	defer upstream.Close()
+	p, err := NewOllamaProxy("127.0.0.1", "0", upstream.URL, "", UpstreamOpenAI)
+	if err != nil {
+		t.Fatalf("NewOllamaProxy: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	req := httptest.NewRequest(http.MethodGet, "/api/models-dev/api.json", nil).WithContext(ctx)
+	time.AfterFunc(50*time.Millisecond, cancel)
+	p.handle(p.newReverseProxy())(httptest.NewRecorder(), req)
+	if strings.Contains(logs.String(), "proxy error") {
+		t.Errorf("a client cancel was logged as a proxy error:\n%s", logs.String())
+	}
+
+	upstream.Close()
+	rec := httptest.NewRecorder()
+	p.handle(p.newReverseProxy())(rec, httptest.NewRequest(http.MethodGet, "/v1/models", nil))
+	if rec.Code != http.StatusBadGateway || !strings.Contains(logs.String(), "proxy error") {
+		t.Errorf("unreachable upstream: status %d, logs:\n%s; want 502 and a logged proxy error", rec.Code, logs.String())
 	}
 }

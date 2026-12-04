@@ -337,7 +337,21 @@ func (p *OllamaProxy) newReverseProxy() *httputil.ReverseProxy {
 		}
 		return nil
 	}
+	proxy.ErrorHandler = proxyError
 	return proxy
+}
+
+// proxyError is httputil's default error handler, except that a request the
+// client itself gave up on is not an error: nothing is logged and nothing is
+// written, since no one is reading. pi, for one, cancels its model-list
+// requests when it starts a newer one. The dashboard still records the
+// request as "client disconnected" (see finishError).
+func proxyError(w http.ResponseWriter, r *http.Request, err error) {
+	if errors.Is(err, context.Canceled) && r.Context().Err() != nil {
+		return
+	}
+	log.Printf("http: proxy error: %v", err)
+	w.WriteHeader(http.StatusBadGateway)
 }
 
 // handle returns the HTTP handler that normalizes request bodies, applies CORS,

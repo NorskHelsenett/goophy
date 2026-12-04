@@ -5,6 +5,14 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+- A request the client cancels is no longer logged as `http: proxy error:
+  context canceled`. pi cancels its model-list fetches when it starts a newer
+  one, which filled the log. An upstream that cannot be reached is still
+  logged and answered with 502.
+
 ## [0.8.0] - 2026-12-04
 
 ### Changed
