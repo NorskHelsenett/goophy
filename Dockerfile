@@ -17,9 +17,12 @@ COPY . ./
 RUN go mod tidy
 ARG TARGETOS
 ARG TARGETARCH
+# Release version stamped into the binary, as GoReleaser does. CI passes it for
+# tag builds only; "dev" keeps the changelog-derived "<x.y.z>-dev" display.
+ARG VERSION=dev
 RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
-    CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -ldflags="-w -s -extldflags '-static'" -o goophy ./cmd/goophy
+    CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -ldflags="-w -s -extldflags '-static' -X main.version=${VERSION}" -o goophy ./cmd/goophy
 
 # Final minimal image
 FROM scratch

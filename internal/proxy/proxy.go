@@ -103,9 +103,16 @@ func copyHeader(dst, src http.Header) {
 }
 
 // normalizeTarget ensures the target URL has a scheme and returns it parsed.
+// Without one, a loopback host (localhost, 127.0.0.1, [::1]) gets http://, as
+// a local Ollama or vLLM serves plain HTTP; any other host gets https://, so a
+// remote gateway is not called over an unencrypted (and often closed) port 80.
 func normalizeTarget(targetURL string) (*url.URL, error) {
 	if !strings.HasPrefix(targetURL, "http://") && !strings.HasPrefix(targetURL, "https://") {
-		targetURL = "http://" + targetURL
+		scheme := "https://"
+		if probe, err := url.Parse("http://" + targetURL); err == nil && isLoopbackName(probe.Hostname()) {
+			scheme = "http://"
+		}
+		targetURL = scheme + targetURL
 	}
 	target, err := url.Parse(targetURL)
 	if err != nil {
