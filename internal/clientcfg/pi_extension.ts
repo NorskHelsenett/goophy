@@ -3,9 +3,9 @@
  *
  * Lists the chat models the local goophy serves (it forwards to the NHN LLM
  * gateway), skipping embedding and reranker models. The gateway's models.dev
- * list gives limits and image input; other upstreams fall back to
- * /v1/models. When goophy is not running at startup, a short static list is
- * used so pi still starts.
+ * list gives limits, image input and the reasoning efforts each model takes;
+ * other upstreams fall back to /v1/models. When goophy is not running at
+ * startup, a short static list is used so pi still starts.
  */
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
@@ -28,6 +28,8 @@ interface GatewayModel {
   max_model_len?: number;
   max_tokens?: number;
   images?: boolean;
+  // Reasoning efforts the model takes; absent when not known.
+  efforts?: string[];
 }
 
 // One model in models.dev's api.json.
@@ -35,7 +37,20 @@ interface ModelsDevModel {
   id?: string;
   name?: string;
   attachment?: boolean;
+  reasoning?: boolean;
+  reasoning_options?: { type?: string; values?: string[] }[];
   limit?: { context?: number; output?: number };
+}
+
+// pi's thinking levels other than "off". Sent as reasoning_effort.
+const LEVELS = ["minimal", "low", "medium", "high", "xhigh"] as const;
+
+// Maps each pi level the model does not take to null, so pi offers only the
+// efforts the gateway lists for it. "off" stays unmapped: pi then sends no
+// reasoning_effort and the model thinks as it does by default, since not
+// every model takes reasoning_effort "none".
+function levelMap(efforts: string[]) {
+  return Object.fromEntries(LEVELS.map((l) => [l, efforts.includes(l) ? l : null]));
 }
 
 // A quarter of the context, at most 32k, so long prompts still fit.
@@ -48,8 +63,9 @@ function toModel(m: GatewayModel) {
   return {
     id: m.id,
     name: m.name || m.id,
-    // pi's thinking levels include "high", which some gateway models refuse.
-    reasoning: false,
+    // Without a list of efforts pi would offer levels the model may refuse.
+    reasoning: !!m.efforts?.length,
+    ...(m.efforts?.length ? { thinkingLevelMap: levelMap(m.efforts) } : {}),
     input: (m.images ? ["text", "image"] : ["text"]) as ("text" | "image")[],
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     contextWindow,
@@ -87,6 +103,7 @@ async function fetchModelsDev(signal: AbortSignal): Promise<GatewayModel[]> {
         max_model_len: m.limit?.context || undefined,
         max_tokens: m.limit?.output || undefined,
         images: m.attachment === true,
+        efforts: m.reasoning ? m.reasoning_options?.find((o) => o.type === "effort")?.values : undefined,
       });
     }
   }
