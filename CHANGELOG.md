@@ -5,6 +5,22 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Changed
+- An `API_ENDPOINT` without a scheme now means `https://` unless the host is
+  loopback (`localhost`, `*.localhost`, `127.0.0.1`, `[::1]`), which keeps
+  `http://`. Before, every such endpoint got `http://`, so `ai.nhn.no` was
+  called on port 80 and every request timed out. A plain-HTTP upstream on
+  another host, such as an Ollama on the LAN or `host.docker.internal`, now
+  needs `http://` written out.
+
+### Fixed
+- The Docker image reports its release version (`0.8.0`) instead of the
+  changelog's version with `-dev`, and the `latest` tag moves only with a
+  stable release. Pushes to `main` were tagged `latest` too, and are now
+  tagged `main`.
+
 ## [0.7.0] - 2026-12-04
 
 ### Changed
