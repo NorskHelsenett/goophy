@@ -28,7 +28,7 @@ interface GatewayModel {
   max_model_len?: number;
   max_tokens?: number;
   images?: boolean;
-  // Reasoning efforts the model takes; absent when not known.
+  // pi levels the model takes as reasoning efforts; absent when none.
   efforts?: string[];
 }
 
@@ -38,7 +38,7 @@ interface ModelsDevModel {
   name?: string;
   attachment?: boolean;
   reasoning?: boolean;
-  reasoning_options?: { type?: string; values?: string[] }[];
+  reasoning_options?: { type?: string; values?: unknown }[];
   limit?: { context?: number; output?: number };
 }
 
@@ -51,6 +51,16 @@ const LEVELS = ["minimal", "low", "medium", "high", "xhigh"] as const;
 // every model takes reasoning_effort "none".
 function levelMap(efforts: string[]) {
   return Object.fromEntries(LEVELS.map((l) => [l, efforts.includes(l) ? l : null]));
+}
+
+// The pi levels among a models.dev effort list, or undefined when it names
+// none, so a list of only other names (or not a list) leaves thinking off.
+function piEfforts(m: ModelsDevModel): string[] | undefined {
+  if (!m.reasoning || !Array.isArray(m.reasoning_options)) return undefined;
+  const values = m.reasoning_options.find((o) => o?.type === "effort")?.values;
+  if (!Array.isArray(values)) return undefined;
+  const efforts = LEVELS.filter((l) => values.includes(l));
+  return efforts.length ? efforts : undefined;
 }
 
 // A quarter of the context, at most 32k, so long prompts still fit.
@@ -103,7 +113,7 @@ async function fetchModelsDev(signal: AbortSignal): Promise<GatewayModel[]> {
         max_model_len: m.limit?.context || undefined,
         max_tokens: m.limit?.output || undefined,
         images: m.attachment === true,
-        efforts: m.reasoning ? m.reasoning_options?.find((o) => o.type === "effort")?.values : undefined,
+        efforts: piEfforts(m),
       });
     }
   }
