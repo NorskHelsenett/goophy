@@ -5,14 +5,15 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.7.0] - 2026-12-04
 
 ### Changed
 - The pi extension turns on thinking for each model the gateway lists
   reasoning efforts for, and pi offers only those efforts: a level the model
   does not take moves to the nearest one it does. Thinking was off for every
-  model before, because some refuse "high". pi's "off" sends no effort, so a
-  model that thinks by default still does.
+  model before, because some refuse "high". A model whose list names none of
+  pi's levels keeps thinking off. pi's "off" sends no effort, so a model that
+  thinks by default still does. Rerun `goophy configure pi` to get it.
 
 ## [0.6.0] - 2026-11-29
 
